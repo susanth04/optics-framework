@@ -1,0 +1,82 @@
+name: coverage-comment
+
+# Runs after `tests` with write access, so fork PRs can still get a comment.
+# It only reads numbers from the artifact. It never runs code from the PR.
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Download this run's coverage
+        run: gh run download "${{ github.event.workflow_run.id }}" --repo "$REPO" --name coverage --dir head
+
+      - name: Download the latest coverage from main
+        continue-on-error: true
+        run: |
+          base_run=$(gh run list --repo "$REPO" --workflow tests.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ -n "$base_run" ]; then
+            gh run download "$base_run" --repo "$REPO" --name coverage --dir base
+          fi
+
+      - name: Build the comment
+        run: |
+          python3 - <<'EOF'
+          import os, re, xml.etree.ElementTree as ET
+
+          def pct(path):
+              if not os.path.exists(path):
+                  return None
+              try:
+                  return float(ET.parse(path).getroot().get("line-rate")) * 100
+              except (ET.ParseError, TypeError, ValueError):
+                  return None
+
+          head = pct("head/coverage.xml")
+          base = pct("base/coverage.xml")
+
+          pr = open("head/pr-number.txt").read().strip()
+          if not re.fullmatch(r"\d+", pr):
+              raise SystemExit("pr-number.txt is not a number")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"PR={pr}\n")
+
+          lines = ["<!-- coverage-comment -->", "### Test coverage", ""]
+          if head is None:
+              lines.append("No coverage report was produced.")
+          else:
+              lines.append(f"Total line coverage: **{head:.2f}%**")
+              if base is not None:
+                  delta = head - base
+                  sign = "+" if delta >= 0 else ""
+                  lines.append(f"Change versus `main`: **{sign}{delta:.2f}%** (main: {base:.2f}%)")
+              else:
+                  lines.append("No baseline from `main` yet.")
+
+          with open("body.md", "w") as out:
+              out.write("\n".join(lines) + "\n")
+          EOF
+
+      - name: Post or update the comment
+        run: |
+          marker='<!-- coverage-comment -->'
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@body.md
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -F body=@body.md
+          fi
